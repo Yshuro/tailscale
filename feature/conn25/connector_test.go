@@ -17,6 +17,7 @@ import (
 	"tailscale.com/types/appctype"
 	"tailscale.com/types/ipproto"
 	"tailscale.com/types/logger"
+	"tailscale.com/types/views"
 	"tailscale.com/util/must"
 )
 
@@ -74,7 +75,7 @@ func TestConnectorExpireTransitIPs(t *testing.T) {
 		t.Fatalf("expireTransitIPs removed %d mappings, want 2", got)
 	}
 
-	c.connector.mu.Lock()
+	c.connector.mu.RLock()
 	if _, ok := c.connector.transitIPs[peerA][tipOne]; ok {
 		t.Fatalf("expected tipOne %v to be removed from the map", tipOne)
 	}
@@ -84,21 +85,21 @@ func TestConnectorExpireTransitIPs(t *testing.T) {
 	if _, ok := c.connector.transitIPs[peerB]; ok {
 		t.Fatalf("expected peerB sub-map to be pruned after its only mapping expired")
 	}
-	c.connector.mu.Unlock()
+	c.connector.mu.RUnlock()
 
 	// advance another 30 mins, expire the other two mappings
 	clock.Advance(30 * time.Minute)
 	if got := c.connector.expireTransitIPs(clock.Now()); got != 2 {
 		t.Fatalf("expireTransitIPs removed %d mappings, want 2", got)
 	}
-	c.connector.mu.Lock()
+	c.connector.mu.RLock()
 	if c.connector.expiryQueue.Len() != 0 {
 		t.Fatalf("queue should be all done now")
 	}
 	if _, ok := c.connector.transitIPs[peerA]; ok {
 		t.Fatalf("expected peerA sub-map to be pruned after all mappings expired")
 	}
-	c.connector.mu.Unlock()
+	c.connector.mu.RUnlock()
 
 	uint32ToIPv4 := func(n uint32) netip.Addr {
 		var buf [4]byte
@@ -120,14 +121,14 @@ func TestConnectorExpireTransitIPs(t *testing.T) {
 	if got := c.connector.expireTransitIPs(clock.Now()); got != 100000 {
 		t.Fatalf("expireTransitIPs removed %d mappings, want 100000, the limit for one run", got)
 	}
-	c.connector.mu.Lock()
+	c.connector.mu.RLock()
 	if c.connector.expiryQueue.Len() != 3 {
 		t.Fatalf("expected 3 items remaining in queue")
 	}
 	if len(c.connector.transitIPs[peerA]) != 3 {
 		t.Fatalf("expected 3 items remaining in peerA transitIPs")
 	}
-	c.connector.mu.Unlock()
+	c.connector.mu.RUnlock()
 }
 
 // TestConnectorDisallowedDestinations checks which destinations
@@ -380,4 +381,63 @@ func TestConnectorIngressAllowProtocols(t *testing.T) {
 			}
 		})
 	}
+}
+
+// connectorForIngress returns a connector configured with appName and a
+// /15 transit pool, holding a mapping for each of the first n transit IPs
+// handed out by transitIPAt, registered by the peer at peerIP under grant.
+func connectorForIngress(logf logger.Logf, peerIP netip.Addr, grant string, n int) *Conn25 {
+	const appName = "app"
+
+	c := newConn25(logf)
+	c.reconfig(&config{
+		isConfigured: true,
+		appsByName:   map[string]appctype.AppConnectorAttr{appName: {}},
+		ipSets:       ipSets{v4Transit: mustIPSetFromPrefix("192.0.0.0/15")},
+	})
+
+	node := (&tailcfg.Node{ID: 1, Addresses: []netip.Prefix{netip.PrefixFrom(peerIP, 32)}}).View()
+	ports := views.SliceOf(must.Get(tailcfg.ParseProtoPortRanges([]string{grant})))
+	for i := range n {
+		c.connector.handleTransitIPRequest(node, peerIP, netip.Addr{}, TransitIPRequest{
+			TransitIP:     transitIPAt(i),
+			DestinationIP: netip.MustParseAddr("203.0.113.1"),
+			App:           appName,
+		}, ports)
+	}
+	return c
+}
+
+// transitIPAt returns the i'th address of the transit pool
+// [connectorForIngress] configures.
+func transitIPAt(i int) netip.Addr {
+	var buf [4]byte
+	binary.BigEndian.PutUint32(buf[:], 0xc0000000|uint32(i))
+	return netip.AddrFrom4(buf)
+}
+
+// BenchmarkConnectorIngressAllow measures the per-packet cost of the filter
+// hook, which every packet a peer sends to a transit IP pays.
+func BenchmarkConnectorIngressAllow(b *testing.B) {
+	const mappings = 1024
+
+	peerIP := netip.MustParseAddr("100.64.0.1")
+	c := connectorForIngress(logger.Discard, peerIP, "tcp:443", mappings)
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		var i int
+		for pb.Next() {
+			i++
+			if allow, _ := c.connector.ingressAllow(packet.Parsed{
+				IPVersion: 4,
+				IPProto:   ipproto.TCP,
+				TCPFlags:  packet.TCPSyn,
+				Src:       netip.AddrPortFrom(peerIP, 12345),
+				Dst:       netip.AddrPortFrom(transitIPAt(i%mappings), 443),
+			}); !allow {
+				b.Fatal("not allowed")
+			}
+		}
+	})
 }
