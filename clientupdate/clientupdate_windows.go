@@ -7,6 +7,7 @@
 package clientupdate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,8 @@ import (
 
 	"github.com/google/uuid"
 	"golang.org/x/sys/windows"
+	"tailscale.com/util/backoff"
+	"tailscale.com/util/cmpver"
 	"tailscale.com/util/winutil"
 	"tailscale.com/util/winutil/authenticode"
 )
@@ -187,71 +190,91 @@ you can run the command prompt as Administrator one of these ways:
 	panic("unreachable")
 }
 
-func (up *Updater) installMSI(msi string) error {
-	var err error
-	for tries := 0; tries < 2; tries++ {
-		// msiexec.exe requires exclusive access to the log file, so create a dedicated one for each run.
-		installLogPath := up.startNewLogFile("tailscale-installer", os.Getenv(winVersionEnv))
-		up.Logf("Install log: %s", installLogPath)
-		cmd := exec.Command("msiexec.exe", "/i", filepath.Base(msi), "/quiet", "/norestart", "/qn", "/L*v", installLogPath)
-		cmd.Dir = filepath.Dir(msi)
-		cmd.Stdout = up.Stdout
-		cmd.Stderr = up.Stderr
-		cmd.Stdin = os.Stdin
-		err = cmd.Run()
-		switch err := err.(type) {
-		case nil:
-			// Success.
-			return nil
-		case *exec.ExitError:
-			// For possible error codes returned by Windows Installer, see
-			// https://web.archive.org/web/20250409144914/https://learn.microsoft.com/en-us/windows/win32/msi/error-codes
-			switch windows.Errno(err.ExitCode()) {
-			case windows.ERROR_SUCCESS_REBOOT_REQUIRED:
-				// In most cases, updating Tailscale should not require a reboot.
-				// If it does, it might be because we failed to close the GUI
-				// and the installer couldn't replace its executable.
-				// The old GUI will continue to run until the next reboot.
-				// Not ideal, but also not a retryable error.
-				up.Logf("[unexpected] reboot required")
-				return nil
-			case windows.ERROR_SUCCESS_REBOOT_INITIATED:
-				// Same as above, but perhaps the device is configured to prompt
-				// the user to reboot and the user has chosen to reboot now.
-				up.Logf("[unexpected] reboot initiated")
-				return nil
-			case windows.ERROR_INSTALL_ALREADY_RUNNING:
-				// The Windows Installer service is currently busy.
-				// It could be our own install initiated by user/MDM/GP, another MSI install or perhaps a Windows Update install.
-				// Anyway, we can't do anything about it right now. The user (or tailscaled) can retry later.
-				// Retrying now will likely fail, and is risky since we might uninstall the current version
-				// and then fail to install the new one, leaving the user with no Tailscale at all.
-				//
-				// TODO(nickkhyl,awly): should we check if this is actually a downgrade before uninstalling the current version?
-				// Also, maybe keep retrying the install longer if we uninstalled the current version due to a failed install attempt?
-				up.Logf("another installation is already in progress")
-				return err
-			}
-		default:
-			// Everything else is a retryable error.
-		}
+// installBusyRetryTimeout is how long installMSI keeps retrying while
+// Windows Installer is busy, if it has already uninstalled the current version.
+const installBusyRetryTimeout = 30 * time.Minute
 
-		up.Logf("Install attempt failed: %v", err)
-		uninstallVersion := up.currentVersion
-		if v := os.Getenv("TS_DEBUG_UNINSTALL_VERSION"); v != "" {
-			uninstallVersion = v
-		}
-		uninstallLogPath := up.startNewLogFile("tailscale-uninstaller", uninstallVersion)
-		// Assume it's a downgrade, which msiexec won't permit. Uninstall our current version first.
-		up.Logf("Uninstalling current version %q for downgrade...", uninstallVersion)
-		up.Logf("Uninstall log: %s", uninstallLogPath)
-		cmd = exec.Command("msiexec.exe", "/x", msiUUIDForVersion(uninstallVersion), "/norestart", "/qn", "/L*v", uninstallLogPath)
-		cmd.Stdout = up.Stdout
-		cmd.Stderr = up.Stderr
-		cmd.Stdin = os.Stdin
-		err = cmd.Run()
-		up.Logf("msiexec uninstall: %v", err)
+func (up *Updater) installMSI(msi string) error {
+	// msiexec won't permit a downgrade, so uninstall the current version first.
+	// Only do it if we know it is a downgrade. A failed upgrade is rolled back
+	// by Windows Installer, whereas uninstalling the current version after
+	// a failure would leave the device without Tailscale if the install fails again.
+	var uninstalled bool
+	if ver := os.Getenv(winVersionEnv); ver != "" && cmpver.Compare(ver, up.currentVersion) < 0 {
+		uninstalled = up.uninstallCurrentMSI() == nil
 	}
+	if !uninstalled {
+		return up.runMSIInstall(msi)
+	}
+
+	// The device has no Tailscale until the install succeeds,
+	// so don't give up right away if Windows Installer is busy.
+	ctx, cancel := context.WithTimeout(context.Background(), installBusyRetryTimeout)
+	defer cancel()
+	bo := backoff.NewBackoff("msiexec", up.Logf, time.Minute, backoff.WithInitialBackoff(10*time.Second))
+	for {
+		err := up.runMSIInstall(msi)
+		if ee, ok := err.(*exec.ExitError); !ok || windows.Errno(ee.ExitCode()) != windows.ERROR_INSTALL_ALREADY_RUNNING || ctx.Err() != nil {
+			return err
+		}
+		bo.BackOff(ctx, err)
+	}
+}
+
+// runMSIInstall runs msiexec to install msi once.
+func (up *Updater) runMSIInstall(msi string) error {
+	// msiexec.exe requires exclusive access to the log file, so create a dedicated one for each run.
+	installLogPath := up.startNewLogFile("tailscale-installer", os.Getenv(winVersionEnv))
+	up.Logf("Install log: %s", installLogPath)
+	cmd := exec.Command("msiexec.exe", "/i", filepath.Base(msi), "/quiet", "/norestart", "/qn", "/L*v", installLogPath)
+	cmd.Dir = filepath.Dir(msi)
+	cmd.Stdout = up.Stdout
+	cmd.Stderr = up.Stderr
+	cmd.Stdin = os.Stdin
+	err := cmd.Run()
+	if err, ok := err.(*exec.ExitError); ok {
+		// For possible error codes returned by Windows Installer, see
+		// https://web.archive.org/web/20250409144914/https://learn.microsoft.com/en-us/windows/win32/msi/error-codes
+		switch windows.Errno(err.ExitCode()) {
+		case windows.ERROR_SUCCESS_REBOOT_REQUIRED:
+			// In most cases, updating Tailscale should not require a reboot.
+			// If it does, it might be because we failed to close the GUI
+			// and the installer couldn't replace its executable.
+			// The old GUI will continue to run until the next reboot.
+			// Not ideal, but also not an error.
+			up.Logf("[unexpected] reboot required")
+			return nil
+		case windows.ERROR_SUCCESS_REBOOT_INITIATED:
+			// Same as above, but perhaps the device is configured to prompt
+			// the user to reboot and the user has chosen to reboot now.
+			up.Logf("[unexpected] reboot initiated")
+			return nil
+		case windows.ERROR_INSTALL_ALREADY_RUNNING:
+			// The Windows Installer service is currently busy.
+			// It could be our own install initiated by user/MDM/GP, another MSI install or perhaps a Windows Update install.
+			// installMSI retries if it has uninstalled the current version.
+			// Otherwise, the user (or tailscaled) can retry later.
+			up.Logf("another installation is already in progress")
+		}
+	}
+	return err
+}
+
+// uninstallCurrentMSI uninstalls the currently installed version of Tailscale.
+func (up *Updater) uninstallCurrentMSI() error {
+	uninstallVersion := up.currentVersion
+	if v := os.Getenv("TS_DEBUG_UNINSTALL_VERSION"); v != "" {
+		uninstallVersion = v
+	}
+	uninstallLogPath := up.startNewLogFile("tailscale-uninstaller", uninstallVersion)
+	up.Logf("Uninstalling current version %q for downgrade...", uninstallVersion)
+	up.Logf("Uninstall log: %s", uninstallLogPath)
+	cmd := exec.Command("msiexec.exe", "/x", msiUUIDForVersion(uninstallVersion), "/norestart", "/qn", "/L*v", uninstallLogPath)
+	cmd.Stdout = up.Stdout
+	cmd.Stderr = up.Stderr
+	cmd.Stdin = os.Stdin
+	err := cmd.Run()
+	up.Logf("msiexec uninstall: %v", err)
 	return err
 }
 
